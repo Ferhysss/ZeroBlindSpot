@@ -125,9 +125,9 @@ class MainWindow(QMainWindow):
             # Инициализация моделей
             from models.yolo_model import YoloModel
             from models.cnn import SimpleCNN
-            self.yolo_model = YoloModel(os.path.join("models", "model.pt")).to(self.device)  # Замени на имя твоей YOLO модели
+            self.yolo_model = YoloModel(os.path.join("models", "model.pt"))
             self.cnn_model = SimpleCNN().to(self.device)
-            self.cnn_model.load_state_dict(torch.load(os.path.join("models", "bucket_cnn.pth")))
+            self.cnn_model.load_state_dict(torch.load(os.path.join("models", "bucket_cnn.pth"), map_location=self.device, weights_only=True))
             self.cnn_model.eval()
 
             # Обработка
@@ -136,7 +136,7 @@ class MainWindow(QMainWindow):
             self.dump_count = 0
             self.frames = []
             self.current_frame_index = 0
-            device = torch.device("cuda" if self.device_combo.currentText() == "GPU" and torch.cuda.is_available() else "cpu")
+            device = "cuda" if self.device_combo.currentText() == "GPU" and torch.cuda.is_available() else "cpu"
             processor = VideoProcessor(self.video_path, self.yolo_model, self.cnn_model, self.parameters, self.project_dir, device)
             processor.frame_processed.connect(self._update_frame)
             processor.finished.connect(self._on_processing_finished)
