@@ -16,9 +16,9 @@ class MainWindow(QMainWindow):
         self.video_path = ""
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.parameters = {
-            "frame_rate": 5,
+            "frame_rate": 10,  # Увеличено для ускорения
             "yolo_conf": 0.5,
-            "bucket_volume": 1.5
+            "bucket_volume": 7.0  # Объём ковша 7 м³
         }
         self.scoop_count = 0
         self.dump_count = 0
@@ -27,6 +27,7 @@ class MainWindow(QMainWindow):
         self.yolo_model = None
         self.cnn_model = None
         self.project_dir = "data/temp"
+        self.processor = None
         self._init_ui()
 
     def _init_ui(self):
@@ -58,7 +59,7 @@ class MainWindow(QMainWindow):
         # Параметры обработки
         self.frame_rate_combo = QComboBox()
         self.frame_rate_combo.addItems(["Каждый кадр (1)", "Каждый 2-й кадр (2)", "Каждый 5-й кадр (5)", "Каждый 10-й кадр (10)"])
-        self.frame_rate_combo.setCurrentText("Каждый 5-й кадр (5)")
+        self.frame_rate_combo.setCurrentText("Каждый 10-й кадр (10)")
         self.frame_rate_combo.currentTextChanged.connect(self._update_frame_rate)
         control_layout.addWidget(QLabel("Частота кадров:"))
         control_layout.addWidget(self.frame_rate_combo)
@@ -76,7 +77,7 @@ class MainWindow(QMainWindow):
         control_layout.addWidget(process_button)
 
         # Статистика
-        self.stats_label = QLabel("Зачерпываний: 0\nВысыпаний: 0\nОбъём: 0.0 м³")
+        self.stats_label = QLabel("Зачерпываний: 0\nВысыпаний: 0\nОбщее ковшей: 0\nОбъём: 0.0 м³")
         control_layout.addWidget(QLabel("Статистика:"))
         control_layout.addWidget(self.stats_label)
         control_layout.addStretch()
@@ -125,7 +126,8 @@ class MainWindow(QMainWindow):
             # Инициализация моделей
             from models.yolo_model import YoloModel
             from models.cnn import SimpleCNN
-            self.yolo_model = YoloModel(os.path.join("models", "model.pt"))
+            device = "cuda" if self.device_combo.currentText() == "GPU" and torch.cuda.is_available() else "cpu"
+            self.yolo_model = YoloModel(os.path.join("models", "model.pt"), device=device)
             self.cnn_model = SimpleCNN().to(self.device)
             self.cnn_model.load_state_dict(torch.load(os.path.join("models", "bucket_cnn.pth"), map_location=self.device, weights_only=True))
             self.cnn_model.eval()
@@ -136,11 +138,10 @@ class MainWindow(QMainWindow):
             self.dump_count = 0
             self.frames = []
             self.current_frame_index = 0
-            device = "cuda" if self.device_combo.currentText() == "GPU" and torch.cuda.is_available() else "cpu"
-            processor = VideoProcessor(self.video_path, self.yolo_model, self.cnn_model, self.parameters, self.project_dir, device)
-            processor.frame_processed.connect(self._update_frame)
-            processor.finished.connect(self._on_processing_finished)
-            processor.start()
+            self.processor = VideoProcessor(self.video_path, self.yolo_model, self.cnn_model, self.parameters, self.project_dir, device)
+            self.processor.frame_processed.connect(self._update_frame)
+            self.processor.finished.connect(self._on_processing_finished)
+            self.processor.start()
             self.stats_label.setText("Обработка начата...")
             logging.info("Video processing started")
         except Exception as e:
@@ -156,18 +157,39 @@ class MainWindow(QMainWindow):
         self._display_frame()
 
     def _on_processing_finished(self):
+        total_buckets = self.scoop_count + self.dump_count
         total_volume = self.scoop_count * self.parameters["bucket_volume"]
         results = {
             "scoop_count": self.scoop_count,
             "dump_count": self.dump_count,
+            "total_buckets": total_buckets,
             "total_volume_m3": total_volume,
             "bucket_volume_m3": self.parameters["bucket_volume"]
         }
         with open(os.path.join(self.project_dir, "results", "summary.yaml"), "w", encoding='utf-8') as f:
             yaml.safe_dump(results, f)
+
+        # Сохранение обработанного видео
+        if self.frames:
+            frame = self.frames[0][0]
+            height, width, _ = frame.shape
+            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+            out = cv2.VideoWriter(os.path.join(self.project_dir, "results", "processed.mp4"), fourcc, 30, (width, height))
+            for frame, bbox, class_id in self.frames:
+                if len(bbox) > 0:
+                    x, y, x2, y2 = map(int, bbox)
+                    cv2.rectangle(frame, (x, y), (x2, y2), (0, 255, 0), 2)
+                    label_dict = {0: "Нейтральный", 1: f"Зачерпывание ({self.scoop_count})", 2: f"Высыпание ({self.dump_count})"}
+                    label = label_dict.get(class_id, f"Неизвестный класс ({class_id})")
+                    cv2.putText(frame, label.encode('utf-8').decode('windows-1251'), (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2, cv2.LINE_AA)
+                out.write(frame)
+            out.release()
+            logging.info("Processed video saved to data/temp/results/processed.mp4")
+
         self.stats_label.setText(
             f"Зачерпываний: {self.scoop_count}\n"
             f"Высыпаний: {self.dump_count}\n"
+            f"Общее ковшей: {total_buckets}\n"
             f"Объём: {total_volume:.2f} м³"
         )
         logging.info(f"Processing finished: {results}")
@@ -187,8 +209,9 @@ class MainWindow(QMainWindow):
         if len(bbox) > 0:
             x, y, x2, y2 = map(int, bbox)
             cv2.rectangle(frame, (x, y), (x2, y2), (0, 255, 0), 2)
-            label = {0: "Нейтральный", 1: f"Зачерпывание ({self.scoop_count})", 2: f"Высыпание ({self.dump_count})"}[class_id]
-            cv2.putText(frame, label, (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+            label_dict = {0: "Нейтральный", 1: f"Зачерпывание ({self.scoop_count})", 2: f"Высыпание ({self.dump_count})"}
+            label = label_dict.get(class_id, f"Неизвестный класс ({class_id})")
+            cv2.putText(frame, label.encode('utf-8').decode('windows-1251'), (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2, cv2.LINE_AA)
         height, width, channel = frame.shape
         bytes_per_line = 3 * width
         q_img = QImage(frame.data, width, height, bytes_per_line, QImage.Format_RGB888).rgbSwapped()
@@ -196,3 +219,8 @@ class MainWindow(QMainWindow):
         self.scene.addPixmap(QPixmap.fromImage(q_img))
         self.graphics_view.fitInView(self.scene.itemsBoundingRect(), Qt.KeepAspectRatio)
         self.current_frame_index += 1
+
+    def closeEvent(self, event):
+        if self.processor and self.processor.isRunning():
+            self.processor.stop()
+        event.accept()
